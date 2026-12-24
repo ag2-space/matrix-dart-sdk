@@ -711,16 +711,17 @@ class MatrixSdkDatabase extends DatabaseApi with DatabaseFileStorage {
     List<String> events,
     Room room,
   ) async {
-    final keys = (await _nonPreloadRoomStateBox.getAllKeys()).where((key) {
-      final tuple = TupleKey.fromString(key);
-      return tuple.parts.first == room.id && !events.contains(tuple.parts[1]);
-    });
+    final raws = await _nonPreloadRoomStateBox.getAllWithKeyPrefix(
+      TupleKey(room.id, '').toString(),
+    );
 
     final unimportantEvents = <Event>[];
-    for (final key in keys) {
-      final raw = await _nonPreloadRoomStateBox.get(key);
-      if (raw == null) continue;
-      unimportantEvents.add(Event.fromJson(copyMap(raw), room));
+    for (final entry in raws.entries) {
+      final tuple = TupleKey.fromString(entry.key);
+      if (tuple.parts.first != room.id || events.contains(tuple.parts[1])) {
+        continue;
+      }
+      unimportantEvents.add(Event.fromJson(copyMap(entry.value), room));
     }
 
     return unimportantEvents.where((event) => event.stateKey != null).toList();
@@ -794,13 +795,12 @@ class MatrixSdkDatabase extends DatabaseApi with DatabaseFileStorage {
   @override
   Future<List<User>> getUsers(Room room) async {
     final users = <User>[];
-    final keys = (await _roomMembersBox.getAllKeys())
-        .where((key) => TupleKey.fromString(key).parts.first == room.id)
-        .toList();
-    final states = await _roomMembersBox.getAll(keys);
-    states.removeWhere((state) => state == null);
-    for (final state in states) {
-      users.add(Event.fromJson(copyMap(state!), room).asUser);
+    final raws = await _roomMembersBox.getAllWithKeyPrefix(
+      TupleKey(room.id, '').toString(),
+    );
+    for (final entry in raws.entries) {
+      if (TupleKey.fromString(entry.key).parts.first != room.id) continue;
+      users.add(Event.fromJson(copyMap(entry.value), room).asUser);
     }
 
     return users;

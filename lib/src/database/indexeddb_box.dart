@@ -237,6 +237,23 @@ class Box<V> {
     return map;
   }
 
+  /// All entries whose key starts with [prefix].
+  Future<Map<String, V>> getAllWithKeyPrefix(
+    String prefix, [
+    IDBTransaction? txn,
+  ]) async {
+    final keys = (await getAllKeys(
+      txn,
+    )).where((key) => key.startsWith(prefix)).toList();
+    final list = await getAll(keys, txn);
+    final values = <String, V>{};
+    for (var i = 0; i < keys.length; i++) {
+      final value = list[i];
+      if (value != null) values[keys[i]] = value;
+    }
+    return values;
+  }
+
   Future<V?> get(String key, [IDBTransaction? txn]) async {
     if (_quickAccessCache.containsKey(key)) return _quickAccessCache[key];
     txn ??= boxCollection._db.transaction(name.toJS, 'readonly');
