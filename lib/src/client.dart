@@ -118,6 +118,11 @@ class Client extends MatrixApi {
   /// trusted and is not scanned again.
   MatrixContentScannerConfig? contentScannerConfig;
 
+  /// State event types which only update the room state when a sync brings
+  /// them in a timeline: they are not stored as timeline events and are not
+  /// published on [onTimelineEvent]. Events from the history are not affected.
+  final Set<String> stateOnlyEventTypes;
+
   /// The compare function how the rooms should be sorted internally.
   /// The [defaultRoomSorter] is used if no custom room sorter is provided.
   RoomSorter? _customRoomSorter;
@@ -213,6 +218,7 @@ class Client extends MatrixApi {
     this.dehydratedDeviceDisplayName = 'Dehydrated Device',
     RoomSorter? customRoomSorter,
     this.contentScannerConfig,
+    this.stateOnlyEventTypes = const {},
   }) : _database = database,
        syncFilter =
            syncFilter ??
@@ -2875,7 +2881,7 @@ class Client extends MatrixApi {
   Future<void> _handleRoomEvents(
     Room room,
     List<StrippedStateEvent> events,
-    EventUpdateType type, {
+    EventUpdateType updateType, {
     bool store = true,
   }) async {
     // Calling events can be omitted if they are outdated from the same sync. So
@@ -2883,6 +2889,12 @@ class Client extends MatrixApi {
     final callEvents = <Event>[];
 
     for (var event in events) {
+      final type =
+          updateType == EventUpdateType.timeline &&
+              event.stateKey != null &&
+              stateOnlyEventTypes.contains(event.type)
+          ? EventUpdateType.state
+          : updateType;
       if (event.type == EventTypes.Encryption) {
         // The client must ignore any new m.room.encryption event to prevent
         // man-in-the-middle attacks!
