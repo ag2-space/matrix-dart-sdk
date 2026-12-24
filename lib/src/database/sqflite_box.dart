@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:matrix/src/database/zone_transaction_mixin.dart';
+import 'package:meta/meta.dart';
 import 'package:sqflite_common/sqflite.dart';
 
 /// Key-Value store abstraction over Sqflite so that the sdk database can use
@@ -39,14 +40,19 @@ class BoxCollection with ZoneTransactionMixin {
     return BoxCollection(sqfliteDatabase, boxNames, name);
   }
 
-  Box<V> openBox<V>(String name) {
+  /// With [quickAccessCacheSize] the box keeps at most that many entries in
+  /// memory, dropping the least recently used ones first.
+  Box<V> openBox<V>(String name, {int? quickAccessCacheSize}) {
     if (!boxNames.contains(name)) {
       throw ('Box with name $name is not in the known box names of this collection.');
     }
-    return Box<V>(name, this);
+    return Box<V>(name, this, quickAccessCacheSize: quickAccessCacheSize);
   }
 
   Batch? _activeBatch;
+
+  /// Boxes holding writes of a batch that is not committed yet.
+  final Set<Box> _boxesWithUncommittedWrites = {};
 
   Future<void> transaction(
     Future<void> Function() action, {
@@ -55,9 +61,15 @@ class BoxCollection with ZoneTransactionMixin {
   }) => zoneTransaction(() async {
     final batch = _db.batch();
     _activeBatch = batch;
-    await action();
-    _activeBatch = null;
-    await batch.commit(noResult: true);
+    try {
+      await action();
+      _activeBatch = null;
+      await batch.commit(noResult: true);
+    } finally {
+      for (final box in _boxesWithUncommittedWrites.toList()) {
+        box._batchDone(batch);
+      }
+    }
   });
 
   Future<void> clear() => transaction(() async {
@@ -81,7 +93,16 @@ class BoxCollection with ZoneTransactionMixin {
 class Box<V> {
   final String name;
   final BoxCollection boxCollection;
+
+  /// Insertion ordered, least recently used entry first when the box is capped.
   final Map<String, V?> _quickAccessCache = {};
+
+  /// Upper bound for [_quickAccessCache], or null for no bound.
+  final int? quickAccessCacheSize;
+
+  /// Keys written in a batch that is not committed yet. The database does not
+  /// have these values, so they must stay in [_quickAccessCache].
+  final Map<String, Batch> _uncommittedWrites = {};
 
   /// _quickAccessCachedKeys is only used to make sure that if you fetch all keys from a
   /// box, you do not need to have an expensive read operation twice. There is
@@ -99,12 +120,50 @@ class Box<V> {
     bool,
   };
 
-  Box(this.name, this.boxCollection) {
+  Box(this.name, this.boxCollection, {this.quickAccessCacheSize}) {
     if (!allowedValueTypes.any((type) => V == type)) {
       throw Exception(
         'Illegal value type for Box: "$V". Must be one of $allowedValueTypes',
       );
     }
+  }
+
+  /// Number of entries currently held in memory.
+  @visibleForTesting
+  int get quickAccessCacheLength => _quickAccessCache.length;
+
+  void _cache(String key, V? value, [Batch? batch]) {
+    if (quickAccessCacheSize == null) {
+      _quickAccessCache[key] = value;
+      return;
+    }
+    // Re-insert so that the entry becomes the most recently used one.
+    _quickAccessCache.remove(key);
+    _quickAccessCache[key] = value;
+    if (batch != null) {
+      _uncommittedWrites[key] = batch;
+      boxCollection._boxesWithUncommittedWrites.add(this);
+    }
+    _evict();
+  }
+
+  void _evict() {
+    final maxSize = quickAccessCacheSize;
+    if (maxSize == null) return;
+    while (_quickAccessCache.length > maxSize) {
+      final oldest = _quickAccessCache.keys.first;
+      // Entries behind an uncommitted one wait until its batch is done.
+      if (_uncommittedWrites.containsKey(oldest)) return;
+      _quickAccessCache.remove(oldest);
+    }
+  }
+
+  void _batchDone(Batch batch) {
+    _uncommittedWrites.removeWhere((_, writtenIn) => writtenIn == batch);
+    if (_uncommittedWrites.isEmpty) {
+      boxCollection._boxesWithUncommittedWrites.remove(this);
+    }
+    _evict();
   }
 
   String? _toString(V? value) {
@@ -170,7 +229,11 @@ class Box<V> {
   }
 
   Future<V?> get(String key, [Transaction? txn]) async {
-    if (_quickAccessCache.containsKey(key)) return _quickAccessCache[key];
+    if (_quickAccessCache.containsKey(key)) {
+      final value = _quickAccessCache[key];
+      if (quickAccessCacheSize != null) _cache(key, value);
+      return value;
+    }
 
     final executor = txn ?? boxCollection._db;
 
@@ -182,13 +245,19 @@ class Box<V> {
     );
 
     final value = result.isEmpty ? null : _fromString(result.single['v']);
-    _quickAccessCache[key] = value;
+    _cache(key, value);
     return value;
   }
 
   Future<List<V?>> getAll(List<String> keys, [Transaction? txn]) async {
     if (!keys.any((key) => !_quickAccessCache.containsKey(key))) {
-      return keys.map((key) => _quickAccessCache[key]).toList();
+      final values = keys.map((key) => _quickAccessCache[key]).toList();
+      if (quickAccessCacheSize != null) {
+        for (var i = 0; i < keys.length; i++) {
+          _cache(keys[i], values[i]);
+        }
+      }
+      return values;
     }
 
     // The SQL operation might fail with more than 1000 keys. We define some
@@ -220,7 +289,7 @@ class Box<V> {
     // `resultMap.values`.
     list.addAll(keys.map((key) => resultMap[key]));
 
-    _quickAccessCache.addAll(resultMap);
+    resultMap.forEach(_cache);
 
     return list;
   }
@@ -239,7 +308,7 @@ class Box<V> {
       txn.insert(name, params, conflictAlgorithm: ConflictAlgorithm.replace);
     }
 
-    _quickAccessCache[key] = val;
+    _cache(key, val, txn);
     _quickAccessCachedKeys?.add(key);
     return;
   }
@@ -255,7 +324,7 @@ class Box<V> {
 
     // Set to null instead remove() so that inside of transactions null is
     // returned.
-    _quickAccessCache[key] = null;
+    _cache(key, null, txn);
     _quickAccessCachedKeys?.remove(key);
     return;
   }
@@ -275,7 +344,7 @@ class Box<V> {
     }
 
     for (final key in keys) {
-      _quickAccessCache[key] = null;
+      _cache(key, null, txn);
       _quickAccessCachedKeys?.removeAll(keys);
     }
     return;
@@ -283,6 +352,7 @@ class Box<V> {
 
   void clearQuickAccessCache() {
     _quickAccessCache.clear();
+    _uncommittedWrites.clear();
     _quickAccessCachedKeys = null;
   }
 
