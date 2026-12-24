@@ -144,6 +144,10 @@ class MatrixSdkDatabase extends DatabaseApi with DatabaseFileStorage {
 
   static const String _eventsBoxName = 'box_events';
 
+  /// Events kept in memory: 20 history pages of 100, above the 800 keys one
+  /// database read asks for at most.
+  static const int eventsQuickAccessCacheSize = 2000;
+
   static const String _seenDeviceIdsBoxName = 'box_seen_device_ids';
 
   static const String _seenDeviceKeysBoxName = 'box_seen_device_keys';
@@ -262,7 +266,10 @@ class MatrixSdkDatabase extends DatabaseApi with DatabaseFileStorage {
     _ssssCacheBox = _collection.openBox(_ssssCacheBoxName);
     _presencesBox = _collection.openBox(_presencesBoxName);
     _timelineFragmentsBox = _collection.openBox(_timelineFragmentsBoxName);
-    _eventsBox = _collection.openBox(_eventsBoxName);
+    _eventsBox = _collection.openBox(
+      _eventsBoxName,
+      quickAccessCacheSize: eventsQuickAccessCacheSize,
+    );
     _seenDeviceIdsBox = _collection.openBox(_seenDeviceIdsBoxName);
     _seenDeviceKeysBox = _collection.openBox(_seenDeviceKeysBoxName);
     _userProfilesBox = _collection.openBox(_userProfilesBoxName);

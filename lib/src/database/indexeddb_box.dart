@@ -63,7 +63,8 @@ class BoxCollection with ZoneTransactionMixin {
     return dbOpenCompleter.future;
   }
 
-  Box<V> openBox<V>(String name) {
+  /// [quickAccessCacheSize] only bounds the cache of the native box.
+  Box<V> openBox<V>(String name, {int? quickAccessCacheSize}) {
     if (!boxNames.contains(name)) {
       throw ('Box with name $name is not in the known box names of this collection.');
     }
