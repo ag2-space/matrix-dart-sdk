@@ -169,6 +169,48 @@ class Box<V> {
     );
   }
 
+  /// All entries whose key starts with [prefix], read with one range query on
+  /// the primary key. Values this box holds in memory win over the stored ones.
+  Future<Map<String, V>> getAllWithKeyPrefix(
+    String prefix, [
+    Transaction? txn,
+  ]) async {
+    if (prefix.isEmpty || prefix.codeUnitAt(prefix.length - 1) >= 0x7f) {
+      throw ArgumentError.value(prefix, 'prefix', 'Must end with ASCII');
+    }
+    final executor = txn ?? boxCollection._db;
+
+    // Every key with this prefix sorts before the prefix with its last
+    // character raised by one.
+    final upperBound =
+        prefix.substring(0, prefix.length - 1) +
+        String.fromCharCode(prefix.codeUnitAt(prefix.length - 1) + 1);
+    final result = await executor.query(
+      name,
+      where: 'k >= ? AND k < ?',
+      whereArgs: [prefix, upperBound],
+      orderBy: 'k',
+    );
+
+    final values = <String, V>{};
+    for (final row in result) {
+      final key = row['k'] as String;
+      if (!key.startsWith(prefix)) continue;
+      if (_quickAccessCache.containsKey(key)) continue;
+      final value = _fromString(row['v']);
+      _quickAccessCache[key] = value;
+      if (value != null) values[key] = value;
+    }
+    // Writes of an open transaction are only in memory until it commits.
+    for (final entry in _quickAccessCache.entries) {
+      final value = entry.value;
+      if (value != null && entry.key.startsWith(prefix)) {
+        values[entry.key] = value;
+      }
+    }
+    return values;
+  }
+
   Future<V?> get(String key, [Transaction? txn]) async {
     if (_quickAccessCache.containsKey(key)) return _quickAccessCache[key];
 
